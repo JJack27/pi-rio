@@ -115,9 +115,10 @@ Not every task needs the same level of detail. `pi-rio` ships with **three separ
 
 ## Fast, cheap, and out of your way
 
-- **Never slows down your main agent.** All sidecar calls run asynchronously in the background—your main model never waits on `pi-rio`.
-- **Instant feedback.** Tool status (`⋯` / `✓` / `✗`) and file line diffs update locally at 0ms while the sidecar summarizes the *why* in parallel.
-- **Pennies per session.** Uses minimal reasoning on a cheap model, skips pure chitchat turns, and merges bursts of read-only steps—while never dropping why a file was edited.
+- **Background analysis.** Pi does not wait for sidecar responses. Each request has a 60-second deadline.
+- **Immediate tool status.** Tool status (`⋯` / `✓` / `✗`) and file line diffs update locally while the sidecar summarizes the *why*.
+- **Append-only trail.** New findings and verdicts get their own entries. Tool statuses can update, but existing findings and tool entries stay in place. The widget previews recent entries; open the overlay for the full trail.
+- **Pennies per session.** Uses minimal reasoning on a cheap model, skips pure chitchat turns, and coalesces queued read-only turns before analysis.
 - **Works with `/tree`.** Snapshots are saved to your Pi session branch, so jumping between branches restores the right trail.
 
 ---

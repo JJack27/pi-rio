@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { applyPatch, createEmptyState, recordFileMutation, startNewRun } from "../src/state.ts";
+import { applyFileNotes, applyPatch, createEmptyState, recordFileMutation, startNewRun } from "../src/state.ts";
 import { renderWidgetLines, wrapPlainText } from "../src/ui.ts";
 
 const mockTheme = {
@@ -41,17 +41,15 @@ test("renderWidgetLines adapts density across low, medium, and high detail level
 	);
 	recordFileMutation(state, { path: "src/auth/tokenStore.ts", action: "edited", addedLines: 12, removedLines: 3 }, 2);
 	recordFileMutation(state, { path: "tests/auth/refresh.test.ts", action: "written", addedLines: 34, removedLines: 0 }, 2);
-	applyPatch(
+	applyFileNotes(
 		state,
 		{
-			op: "keep",
 			fileChanges: [
 				{ path: "tokenStore.ts", why: "Add 60s skew window" },
 				{ path: "refresh.test.ts", why: "Cover near-expiry retry race" },
 			],
 		},
 		2,
-		Date.now(),
 		"high",
 	);
 

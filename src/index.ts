@@ -1,12 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
-import { pruneStaleLiveFiles, publishLiveSession } from "./live.ts";
+import { createLivePublisher, pruneStaleLiveFiles } from "./live.ts";
 import { normalizeDetailLevel, resolveOutputLanguage } from "./prompts.ts";
 import { resolveSidecarModel, runSidecarAnalysis } from "./sidecar.ts";
 import {
+	applyFileNotes,
 	applyPatch,
 	cleanText,
 	cloneSnapshot,
@@ -203,6 +205,7 @@ export default function piRioExtension(pi: ExtensionAPI) {
 	let disposed = false;
 	let liveSessionId: string | null = null;
 	let liveCwd: string | null = null;
+	const publishLiveSession = createLivePublisher();
 	let activeAbort: AbortController | null = null;
 	let inFlight = false;
 	const pendingQueue: TurnDelta[] = [];
@@ -232,6 +235,7 @@ export default function piRioExtension(pi: ExtensionAPI) {
 					spinnerIndex = (spinnerIndex + 1) % 10;
 					refreshUi(undefined, true);
 				}, 110);
+				spinnerTimer.unref();
 			}
 		} else {
 			stopSpinner();
@@ -265,9 +269,9 @@ export default function piRioExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	function syncLive(alive = true): void {
+	function syncLive(alive = true): Promise<void> | undefined {
 		if (!liveSessionId || !liveCwd) return;
-		publishLiveSession({
+		return publishLiveSession({
 			sessionId: liveSessionId,
 			cwd: liveCwd,
 			alive,
@@ -281,7 +285,7 @@ export default function piRioExtension(pi: ExtensionAPI) {
 	function refreshUi(ctx?: ExtensionContext, skipLive = false): void {
 		if (disposed) return;
 		if (!skipLive) {
-			syncLive(true);
+			void syncLive(true);
 		}
 		const targetCtx = ctx ?? lastCtx ?? undefined;
 		if (!targetCtx) return;
@@ -329,6 +333,7 @@ export default function piRioExtension(pi: ExtensionAPI) {
 	}
 
 	function cancelInFlight(): void {
+		runGeneration += 1;
 		pendingQueue.length = 0;
 		if (activeAbort) {
 			activeAbort.abort();
@@ -380,6 +385,7 @@ export default function piRioExtension(pi: ExtensionAPI) {
 			return;
 		}
 
+		inFlight = true;
 		void drainSidecar(delta, modelRegistry, fallbackModel, runGeneration).catch(() => {
 			// Last-resort guard: a background sidecar failure must never crash the Pi process.
 		});
@@ -392,23 +398,26 @@ export default function piRioExtension(pi: ExtensionAPI) {
 		generation: number,
 	): Promise<void> {
 		let next: TurnDelta | null = firstDelta;
-		inFlight = true;
-		state.isAnalyzing = true;
-		syncSpinner();
-		refreshUi();
-
 		try {
+			// Give Pi its event-loop turn before model lookup, prompt setup, and provider startup.
+			await setImmediate();
+			if (disposed || generation !== runGeneration) return;
+			state.isAnalyzing = true;
+			syncSpinner();
+			refreshUi();
+
 			while (next && !disposed && generation === runGeneration && config.enabled) {
 				const delta = next;
 				next = null;
 
 				const controller = new AbortController();
+				const requestConfig = { ...config };
 				activeAbort = controller;
 
 				try {
 					const result = await runSidecarAnalysis(
 						modelRegistry,
-						config,
+						requestConfig,
 						state,
 						delta,
 						controller.signal,
@@ -427,14 +436,14 @@ export default function piRioExtension(pi: ExtensionAPI) {
 					stats.activeModelLabel = result.modelLabel;
 					stats.lastError = undefined;
 
-					applyPatch(state, result.patch, delta.turnIndex, Date.now(), config.detail, currentResolvedLang());
+					applyPatch(state, result.patch, delta.turnIndex, Date.now(), requestConfig.detail, resolveOutputLanguage(requestConfig.language));
 					if (result.patch.changeNote || result.patch.fileChanges?.length) {
 						turnFileNotes.set(delta.turnIndex, {
 							changeNote: result.patch.changeNote,
 							fileChanges: result.patch.fileChanges,
 						});
 					}
-					persistSnapshot();
+					if (!state.isRunning) persistSnapshot();
 					refreshUi();
 				} catch (err) {
 					if (disposed || controller.signal.aborted || generation !== runGeneration) {
@@ -454,10 +463,12 @@ export default function piRioExtension(pi: ExtensionAPI) {
 				}
 			}
 		} finally {
-			inFlight = false;
-			state.isAnalyzing = false;
-			syncSpinner();
-			refreshUi();
+			if (!disposed && generation === runGeneration) {
+				inFlight = false;
+				state.isAnalyzing = false;
+				syncSpinner();
+				refreshUi();
+			}
 		}
 	}
 
@@ -507,7 +518,7 @@ export default function piRioExtension(pi: ExtensionAPI) {
 		state = reconstructStateFromBranch(ctx);
 		widgetMounted = false;
 		widgetRequestRender = null;
-		pruneStaleLiveFiles();
+		void pruneStaleLiveFiles();
 		refreshUi(ctx);
 	});
 
@@ -518,12 +529,10 @@ export default function piRioExtension(pi: ExtensionAPI) {
 		refreshUi(ctx);
 	});
 
-	pi.on("session_shutdown", (_event, ctx) => {
-		// Bump generation so any in-flight drain loop exits without touching UI.
-		runGeneration += 1;
+	pi.on("session_shutdown", async (_event, ctx) => {
 		cancelInFlight();
 		stopSpinner();
-		syncLive(false);
+		const finalLiveWrite = syncLive(false);
 		safeUi(() => {
 			if (ctx.hasUI && widgetMounted) {
 				ctx.ui.setWidget(WIDGET_KEY, undefined);
@@ -534,6 +543,7 @@ export default function piRioExtension(pi: ExtensionAPI) {
 		widgetRequestRender = null;
 		activeOverlay = null;
 		lastCtx = null;
+		await finalLiveWrite;
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
@@ -543,7 +553,6 @@ export default function piRioExtension(pi: ExtensionAPI) {
 		if (event.messageType !== "user") return;
 
 		cancelInFlight();
-		runGeneration += 1;
 		currentTurnIndex = 0;
 		currentTurnOutcomes = [];
 		toolTargetsById.clear();
@@ -616,18 +625,7 @@ export default function piRioExtension(pi: ExtensionAPI) {
 			recordFileMutation(state, meta.mutation, meta.turnIndex);
 			const savedNotes = turnFileNotes.get(meta.turnIndex);
 			if (savedNotes) {
-				applyPatch(
-					state,
-					{
-						op: "keep",
-						changeNote: savedNotes.changeNote,
-						fileChanges: savedNotes.fileChanges,
-					},
-					meta.turnIndex,
-					Date.now(),
-					config.detail,
-					currentResolvedLang(),
-				);
+				applyFileNotes(state, savedNotes, meta.turnIndex, config.detail);
 			}
 		}
 		const target = meta?.target ?? event.toolName;

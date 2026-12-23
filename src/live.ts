@@ -1,7 +1,6 @@
-import { mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdir, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { cloneSnapshot } from "./state.ts";
 import type { DetailLevel, IntentState, SidecarStats } from "./types.ts";
 
 export const LIVE_DIR = join(homedir(), ".pi", "agent", "rio-live");
@@ -32,7 +31,7 @@ export function getLiveFilePath(sessionId: string): string {
 	return join(LIVE_DIR, `${sanitizeFileName(sessionId)}.json`);
 }
 
-export function publishLiveSession(params: {
+interface LiveUpdate {
 	sessionId: string;
 	cwd: string;
 	alive: boolean;
@@ -40,13 +39,32 @@ export function publishLiveSession(params: {
 	language: string;
 	stats: SidecarStats;
 	state: IntentState;
-}): void {
+}
+
+export function createLivePublisher(): (update: LiveUpdate) => Promise<void> {
+	let pending: LiveUpdate | undefined;
+	let writing: Promise<void> | undefined;
+	return (update) => {
+		pending = update;
+		// The live file is a projection, not the log. One writer keeps the final update last.
+		writing ??= Promise.resolve().then(async () => {
+			try {
+				while (pending) {
+					const next = pending;
+					pending = undefined;
+					await publishLiveSession(next);
+				}
+			} finally {
+				writing = undefined;
+			}
+		});
+		return writing;
+	};
+}
+
+async function publishLiveSession(params: LiveUpdate): Promise<void> {
 	try {
-		mkdirSync(LIVE_DIR, { recursive: true });
-		const snapshot = cloneSnapshot(params.state);
-		// Preserve live running/analyzing flags for external viewers
-		snapshot.isRunning = params.alive ? params.state.isRunning : false;
-		snapshot.isAnalyzing = params.alive ? params.state.isAnalyzing : false;
+		await mkdir(LIVE_DIR, { recursive: true });
 
 		const payload: LiveSessionPayload = {
 			version: 1,
@@ -62,28 +80,31 @@ export function publishLiveSession(params: {
 			alive: params.alive,
 			updatedAt: Date.now(),
 			stats: { ...params.stats },
-			state: snapshot,
+			state: {
+				...params.state,
+				isRunning: params.alive && params.state.isRunning,
+				isAnalyzing: params.alive && params.state.isAnalyzing,
+			},
 		};
 
 		const target = getLiveFilePath(params.sessionId);
 		const tmp = `${target}.${process.pid}.tmp`;
-		writeFileSync(tmp, JSON.stringify(payload), "utf8");
-		renameSync(tmp, target);
+		await writeFile(tmp, JSON.stringify(payload), "utf8");
+		await rename(tmp, target);
 	} catch {
 		// Best-effort live sync; never interrupt Pi
 	}
 }
 
-export function pruneStaleLiveFiles(now = Date.now()): void {
+export async function pruneStaleLiveFiles(now = Date.now()): Promise<void> {
 	try {
-		mkdirSync(LIVE_DIR, { recursive: true });
-		for (const name of readdirSync(LIVE_DIR)) {
+		for (const name of await readdir(LIVE_DIR)) {
 			if (!name.endsWith(".json")) continue;
 			const full = join(LIVE_DIR, name);
 			try {
-				const st = statSync(full);
+				const st = await stat(full);
 				if (now - st.mtimeMs > STALE_DEAD_MS) {
-					unlinkSync(full);
+					await unlink(full);
 				}
 			} catch {
 				// Ignore individual file errors

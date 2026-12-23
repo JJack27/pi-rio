@@ -39,6 +39,7 @@ interface UiStrings {
 	topicBadge: (index: number, total: number, archived: boolean) => string;
 	noPromptYet: string;
 	warningPrefix: string;
+	changeLabel: string;
 	emptyBody: string;
 	statsLine: (calls: number, inTok: number, outTok: number, cost: string, avg: string) => string;
 	lastErrorPrefix: string;
@@ -77,6 +78,7 @@ const EN_STRINGS: UiStrings = {
 	topicBadge: (idx, total, archived) => `[Request ${idx}/${total} · ${archived ? "History" : "Live"}]`,
 	noPromptYet: "(no request yet)",
 	warningPrefix: "⚠ Alert:",
+	changeLabel: "Change:",
 	emptyBody: "No trail recorded yet. Send a task to the agent to begin live tracking.",
 	statsLine: (calls, inTok, outTok, cost, avg) =>
 		`Calls ${calls} · ${inTok}in/${outTok}out · ${cost} · avg ${avg}`,
@@ -116,6 +118,7 @@ const ZH_STRINGS: UiStrings = {
 	topicBadge: (idx, total, archived) => `[请求 ${idx}/${total} · ${archived ? "历史" : "当前"}]`,
 	noPromptYet: "(暂无请求)",
 	warningPrefix: "⚠ 提醒:",
+	changeLabel: "修改:",
 	emptyBody: "还没有追踪记录。发一条任务给 Agent 后这里会实时更新。",
 	statsLine: (calls, inTok, outTok, cost, avg) =>
 		`调用 ${calls}次 · ${inTok}in/${outTok}out · ${cost} · 均值 ${avg}`,
@@ -251,9 +254,8 @@ export function renderWidgetLines(
 	const headerRight = theme.fg("dim", `[${stepCount}${histTag}${detailTag} · ${stateTag} · ${s.expandHint}]`);
 	lines.push(truncateToWidth(`${headerLeft}  ${headerRight}`, width));
 
-	const activeIdx = state.steps.findIndex((st) => st.status === "active");
-	const currentIdx = activeIdx >= 0 ? activeIdx : state.steps.length - 1;
-	const current = currentIdx >= 0 ? state.steps[currentIdx] : undefined;
+	const currentIdx = state.steps.length - 1;
+	const current = state.steps[currentIdx];
 
 	// Completed history steps shown above current step depend on granularity:
 	// low: 0 previous steps | medium: 1 previous step | high: up to 2 previous steps
@@ -276,8 +278,10 @@ export function renderWidgetLines(
 			? theme.fg(current.status === "rejected" ? "warning" : "success", ` → ${current.verdict}`)
 			: "";
 
+		const tools = current.tools.length > 0 ? current.tools :
+			state.steps.findLast((step) => step.isPlaceholder && step.turnIndices.includes(current.turnIndices[0]!))?.tools ?? [];
 		if (detail === "low") {
-			const failedCount = current.tools.filter((t) => t.status === "error").length;
+			const failedCount = tools.filter((t) => t.status === "error").length;
 			const errBadge = failedCount > 0 ? `  ${theme.fg("error", `(${s.toolErrors(failedCount)})`)}` : "";
 			lines.push(
 				truncateToWidth(`  ${stepIcon(current, theme)} ${phase} ${current.intent}${verdict}${errBadge}`, width),
@@ -287,8 +291,7 @@ export function renderWidgetLines(
 				current.status === "active" && current.hypothesis
 					? theme.fg("dim", ` · ${s.hypLabel} ${current.hypothesis}`)
 					: "";
-			const toolsBadge =
-				current.tools.length > 0 ? `  ${theme.fg("dim", formatCompactTools(current.tools, s))}` : "";
+			const toolsBadge = tools.length > 0 ? `  ${theme.fg("dim", formatCompactTools(tools, s))}` : "";
 			lines.push(
 				truncateToWidth(
 					`  ${stepIcon(current, theme)} ${phase} ${current.intent}${hyp}${verdict}${toolsBadge}`,
@@ -297,8 +300,7 @@ export function renderWidgetLines(
 			);
 		} else {
 			// High detail: dedicated lines for hypothesis, evidence, and nextPlan
-			const toolsBadge =
-				current.tools.length > 0 ? `  ${theme.fg("dim", formatCompactTools(current.tools, s))}` : "";
+			const toolsBadge = tools.length > 0 ? `  ${theme.fg("dim", formatCompactTools(tools, s))}` : "";
 			lines.push(
 				truncateToWidth(`  ${stepIcon(current, theme)} ${phase} ${current.intent}${verdict}${toolsBadge}`, width),
 			);
@@ -641,12 +643,18 @@ export class RioOverlayComponent {
 				if (detail === "high" && step.evidence) {
 					pushLabeledField(s.evidLabel, step.evidence, "muted", idx);
 				}
-				if (detail === "high" && step.nextPlan && step.status === "active") {
+				if (detail === "high" && step.nextPlan) {
 					pushLabeledField(s.nextLabel, step.nextPlan, "dim", idx);
 				}
 				if (step.verdict) {
 					const verdictColor = step.status === "rejected" ? "warning" : "success";
 					pushLabeledField(s.verdictLabel, step.verdict, verdictColor, idx);
+				}
+
+				if (step.warning) pushLabeledField(s.warningPrefix, step.warning, "warning", idx);
+				if (step.changeNote) pushLabeledField(s.changeLabel, step.changeNote, "muted", idx);
+				for (const file of step.fileChanges ?? []) {
+					pushLabeledField(file.path, file.why, "muted", idx);
 				}
 
 				if (expanded && step.tools.length > 0) {

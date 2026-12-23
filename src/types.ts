@@ -29,12 +29,15 @@ export interface IntentStep {
 	/** Anticipated next move or fallback plan (populated primarily in high detail mode). */
 	nextPlan?: string;
 	verdict?: string;
+	warning?: string | null;
+	changeNote?: string;
+	fileChanges?: FileChangeNote[];
 	tools: ToolRecord[];
 	startedAt: number;
 	endedAt?: number;
 	turnIndices: number[];
 	runSeq?: number;
-	/** True when created by Layer 0 before the first sidecar response arrives. */
+	/** True for local tool activity, not model commentary. */
 	isPlaceholder?: boolean;
 }
 
