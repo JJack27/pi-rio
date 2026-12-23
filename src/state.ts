@@ -2,16 +2,14 @@ import { DETAIL_PROFILES, isChineseUiLanguage } from "./prompts.ts";
 import type {
 	ArchivedTopic,
 	DetailLevel,
+	FileChangeNote,
 	IntentPatch,
 	IntentPhase,
 	IntentState,
 	IntentStep,
 	ToolCallSummary,
-	ToolRecord,
 	TouchedFile,
 } from "./types.ts";
-
-const MAX_ARCHIVED_TOPICS = 12;
 
 const VALID_PHASES: ReadonlySet<IntentPhase> = new Set([
 	"explore",
@@ -131,15 +129,13 @@ export function startNewRun(
 	const prevFallback = isChineseUiLanguage(resolvedLang) ? "上一请求" : "Previous request";
 	if (state.steps.length > 0 || state.touchedFiles.length > 0) {
 		const archived: ArchivedTopic = {
-			id: nextHistory.length + 1,
+			id: (nextHistory.at(-1)?.id ?? 0) + 1,
 			goal: state.goal || prevFallback,
 			rawPrompt: state.rawPrompt,
 			steps: state.steps.map((s) => ({
-				...s,
+				...cloneStep(s),
 				status: s.status === "active" ? ("done" as const) : s.status,
 				endedAt: s.endedAt ?? now,
-				turnIndices: [...s.turnIndices],
-				tools: s.tools.map((t) => ({ ...t })),
 			})),
 			touchedFiles: state.touchedFiles.map((f) => ({ ...f })),
 			startedAt: state.startedAt,
@@ -148,15 +144,13 @@ export function startNewRun(
 		nextHistory.push(archived);
 	}
 
-	const trimmedHistory = nextHistory.slice(-MAX_ARCHIVED_TOPICS);
-
 	return {
 		goal: formatRootQuestion(rawPrompt, 76, resolvedLang),
 		rawPrompt: formatRootQuestion(rawPrompt, 280, resolvedLang),
 		runSeq: state.runSeq + 1,
 		steps: [],
 		touchedFiles: [],
-		history: trimmedHistory,
+		history: nextHistory,
 		warning: undefined,
 		isRunning: true,
 		isAnalyzing: false,
@@ -249,8 +243,8 @@ export function recordFileMutation(
 	now = Date.now(),
 ): void {
 	const existing = state.touchedFiles.find((f) => f.path === mutation.path);
-	const active = getActiveStep(state);
-	const fallbackNote = active && !active.isPlaceholder && active.phase === "edit" ? active.intent : undefined;
+	const analysis = state.steps.findLast((step) => !step.isPlaceholder && step.turnIndices.includes(turnIndex));
+	const fallbackNote = analysis?.phase === "edit" ? analysis.intent : undefined;
 
 	if (existing) {
 		existing.editCount += 1;
@@ -277,13 +271,6 @@ export function recordFileMutation(
 	state.lastUpdatedAt = now;
 }
 
-export function getActiveStep(state: IntentState): IntentStep | undefined {
-	for (let i = state.steps.length - 1; i >= 0; i--) {
-		if (state.steps[i]!.status === "active") return state.steps[i]!;
-	}
-	return undefined;
-}
-
 export function ensurePlaceholderStep(
 	state: IntentState,
 	turnIndex: number,
@@ -291,11 +278,8 @@ export function ensurePlaceholderStep(
 	now = Date.now(),
 	resolvedLang = "en",
 ): IntentStep {
-	const active = getActiveStep(state);
-	if (active) {
-		if (!active.turnIndices.includes(turnIndex)) active.turnIndices.push(turnIndex);
-		return active;
-	}
+	const existing = state.steps.findLast((step) => step.isPlaceholder && step.turnIndices.includes(turnIndex));
+	if (existing) return existing;
 
 	const phase = inferPhaseFromTools(toolCalls);
 	const isZh = isChineseUiLanguage(resolvedLang);
@@ -379,33 +363,24 @@ export function recordToolEnd(
 	}
 }
 
-export function applyPatch(
+export function applyFileNotes(
 	state: IntentState,
-	patch: IntentPatch,
+	patch: Pick<IntentPatch, "changeNote" | "fileChanges">,
 	turnIndex: number,
-	now = Date.now(),
-	detail: DetailLevel = "medium",
-	resolvedLang = "en",
+	detail: DetailLevel,
 ): void {
 	const limits = DETAIL_PROFILES[detail].limits;
-
-	if (patch.warning === null) {
-		state.warning = undefined;
-	} else if (typeof patch.warning === "string" && patch.warning.trim()) {
-		state.warning = cleanText(patch.warning, limits.warning);
+	const note = patch.changeNote ? cleanText(patch.changeNote, limits.changeNote) : undefined;
+	const files = state.touchedFiles.filter((file) => file.lastTurnIndex === turnIndex);
+	if (note) {
+		for (const file of files) file.lastNote = note;
 	}
-
-	const note = patch.changeNote
-		? cleanText(patch.changeNote, limits.changeNote)
-		: patch.phase === "edit" && patch.intent
-			? cleanText(patch.intent, limits.changeNote)
-			: undefined;
 
 	if (patch.fileChanges && patch.fileChanges.length > 0) {
 		for (const fc of patch.fileChanges) {
 			const needle = fc.path.replace(/^@/, "").replace(/\\/g, "/").toLowerCase();
 			if (!needle || !fc.why) continue;
-			const matched = state.touchedFiles.find((f) => {
+			const matched = files.find((f) => {
 				const full = f.path.replace(/\\/g, "/").toLowerCase();
 				const short = f.shortPath.toLowerCase();
 				return full === needle || short === needle || full.endsWith(`/${needle}`) || short.endsWith(needle);
@@ -415,145 +390,68 @@ export function applyPatch(
 			}
 		}
 	}
-
-	if (note) {
-		for (const file of state.touchedFiles) {
-			if (file.lastTurnIndex === turnIndex || (!file.lastNote && turnIndex - file.lastTurnIndex <= 1)) {
-				file.lastNote = note;
-			}
-		}
-	}
-
-	const active = getActiveStep(state);
-
-	// Upgrade a Layer 0 placeholder in place instead of creating a duplicate step.
-	if (active && active.isPlaceholder && patch.op !== "done") {
-		active.isPlaceholder = false;
-		if (patch.phase) active.phase = normalizePhase(patch.phase, active.phase);
-		if (patch.intent) active.intent = cleanText(patch.intent, limits.intent);
-		if (patch.hypothesis) active.hypothesis = cleanText(patch.hypothesis, limits.hypothesis);
-		if (patch.evidence) active.evidence = cleanText(patch.evidence, limits.evidence);
-		if (patch.nextPlan) active.nextPlan = cleanText(patch.nextPlan, limits.nextPlan);
-		if (!active.turnIndices.includes(turnIndex)) active.turnIndices.push(turnIndex);
-		state.lastUpdatedAt = now;
-		return;
-	}
-
-	switch (patch.op) {
-		case "keep": {
-			if (active) {
-				if (patch.phase) active.phase = normalizePhase(patch.phase, active.phase);
-				if (patch.intent) active.intent = cleanText(patch.intent, limits.intent);
-				if (patch.hypothesis) active.hypothesis = cleanText(patch.hypothesis, limits.hypothesis);
-				if (patch.evidence) active.evidence = cleanText(patch.evidence, limits.evidence);
-				if (patch.nextPlan) active.nextPlan = cleanText(patch.nextPlan, limits.nextPlan);
-				if (patch.prevVerdict) active.verdict = cleanText(patch.prevVerdict, limits.verdict);
-				if (!active.turnIndices.includes(turnIndex)) active.turnIndices.push(turnIndex);
-			} else if (!state.isRunning && state.steps.length > 0) {
-				const last = state.steps[state.steps.length - 1]!;
-				if (patch.prevVerdict) last.verdict = cleanText(patch.prevVerdict, limits.verdict);
-				if (patch.evidence) last.evidence = cleanText(patch.evidence, limits.evidence);
-			} else if (patch.intent) {
-				pushStep(state, patch, turnIndex, now, detail, resolvedLang);
-			}
-			break;
-		}
-		case "push": {
-			if (active) {
-				active.status = "done";
-				active.endedAt = now;
-				if (patch.prevVerdict) active.verdict = cleanText(patch.prevVerdict, limits.verdict);
-			}
-			pushStep(state, patch, turnIndex, now, detail, resolvedLang);
-			break;
-		}
-		case "resolve_and_push": {
-			if (active) {
-				active.status = patch.prevOutcome === "rejected" ? "rejected" : "done";
-				active.endedAt = now;
-				if (patch.prevVerdict) active.verdict = cleanText(patch.prevVerdict, limits.verdict);
-			}
-			pushStep(state, patch, turnIndex, now, detail, resolvedLang);
-			break;
-		}
-		case "pivot": {
-			if (active) {
-				active.status = "rejected";
-				active.endedAt = now;
-				if (patch.prevVerdict) active.verdict = cleanText(patch.prevVerdict, limits.verdict);
-			}
-			pushStep(state, patch, turnIndex, now, detail, resolvedLang);
-			break;
-		}
-		case "done": {
-			// Final turn's sidecar often arrives right after agent_settled already closed the last step.
-			const target = active ?? state.steps[state.steps.length - 1];
-			if (target) {
-				const wasPlaceholder = Boolean(target.isPlaceholder);
-				target.isPlaceholder = false;
-				target.status = "done";
-				target.endedAt = target.endedAt ?? now;
-				if (patch.evidence) target.evidence = cleanText(patch.evidence, limits.evidence);
-				if (patch.prevVerdict) {
-					target.verdict = cleanText(patch.prevVerdict, limits.verdict);
-				} else if (patch.intent && wasPlaceholder) {
-					target.intent = cleanText(patch.intent, limits.intent);
-				}
-			}
-			break;
-		}
-	}
-
-	// Move current-turn tools from the just-closed step onto the newly pushed active step.
-	const newActive = getActiveStep(state);
-	if (newActive && active && newActive.id !== active.id) {
-		const moved: ToolRecord[] = [];
-		const kept: ToolRecord[] = [];
-		for (const tool of active.tools) {
-			if (tool.status === "running" || tool.turnIndex === turnIndex) {
-				moved.push(tool);
-			} else {
-				kept.push(tool);
-			}
-		}
-		if (moved.length > 0) {
-			active.tools = kept;
-			for (const tool of moved) {
-				if (!newActive.tools.some((t) => t.toolCallId === tool.toolCallId)) {
-					newActive.tools.push(tool);
-				}
-			}
-		}
-	}
-
-	state.lastUpdatedAt = now;
 }
 
-function pushStep(
+export function applyPatch(
 	state: IntentState,
 	patch: IntentPatch,
 	turnIndex: number,
-	now: number,
-	detail: DetailLevel,
-	resolvedLang: string,
+	now = Date.now(),
+	detail: DetailLevel = "medium",
+	resolvedLang = "en",
 ): void {
 	const limits = DETAIL_PROFILES[detail].limits;
-	const fallbackIntent = isChineseUiLanguage(resolvedLang) ? "推进下一步" : "Advance to next step";
-	const step: IntentStep = {
+	const changeNote = cleanText(patch.changeNote, limits.changeNote);
+	applyFileNotes(state, {
+		changeNote: changeNote || (patch.phase === "edit" ? patch.intent : undefined),
+		fileChanges: patch.fileChanges,
+	}, turnIndex, detail);
+
+	const warning = patch.warning === null ? null : cleanText(patch.warning, limits.warning) || undefined;
+	if (warning !== undefined) state.warning = warning ?? undefined;
+
+	const intent = cleanText(patch.intent, limits.intent);
+	const hypothesis = cleanText(patch.hypothesis, limits.hypothesis);
+	const evidence = cleanText(patch.evidence, limits.evidence);
+	const nextPlan = cleanText(patch.nextPlan, limits.nextPlan);
+	const verdict = cleanText(patch.prevVerdict, limits.verdict);
+	if (patch.op === "keep" && !intent && !hypothesis && !evidence && !nextPlan && !verdict && !changeNote &&
+		!patch.fileChanges?.length && warning === undefined) return;
+
+	const previous = state.steps.findLast((step) => !step.isPlaceholder);
+	const localStep = state.steps.findLast((step) => step.isPlaceholder && step.turnIndices.includes(turnIndex));
+	if (previous?.status === "active") {
+		previous.status = patch.op === "pivot" || (patch.op === "resolve_and_push" && patch.prevOutcome === "rejected")
+			? "rejected"
+			: "done";
+		previous.endedAt = now;
+	}
+	if (localStep?.status === "active") {
+		localStep.status = "done";
+		localStep.endedAt = now;
+	}
+
+	// Verdicts and revised findings are new entries. A slow model must never rewrite a row already shown.
+	const done = patch.op === "done" || !state.isRunning;
+	state.steps.push({
 		id: state.steps.length + 1,
-		phase: normalizePhase(patch.phase, "explore"),
-		status: "active",
-		intent: cleanText(patch.intent, limits.intent) || fallbackIntent,
-		hypothesis: patch.hypothesis ? cleanText(patch.hypothesis, limits.hypothesis) : undefined,
-		evidence: patch.evidence ? cleanText(patch.evidence, limits.evidence) : undefined,
-		nextPlan: patch.nextPlan ? cleanText(patch.nextPlan, limits.nextPlan) : undefined,
+		phase: patch.op === "done" ? "done" : normalizePhase(patch.phase, previous?.phase ?? localStep?.phase),
+		status: done ? "done" : "active",
+		intent: intent || (isChineseUiLanguage(resolvedLang) ? "分析更新" : "Analysis update"),
+		hypothesis: hypothesis || undefined,
+		evidence: evidence || undefined,
+		nextPlan: nextPlan || undefined,
+		verdict: verdict || undefined,
+		warning,
+		changeNote: changeNote || undefined,
+		fileChanges: patch.fileChanges?.map((file) => ({ ...file })),
 		tools: [],
 		startedAt: now,
+		endedAt: done ? now : undefined,
 		turnIndices: [turnIndex],
 		runSeq: state.runSeq,
-		isPlaceholder: false,
-	};
-	state.steps.push(step);
+	});
+	state.lastUpdatedAt = now;
 }
 
 export function finalizeRun(state: IntentState, aborted: boolean, now = Date.now()): void {
@@ -586,19 +484,20 @@ export function cloneSnapshot(state: IntentState): IntentState {
 		startedAt: state.startedAt,
 		lastUpdatedAt: state.lastUpdatedAt,
 		touchedFiles: state.touchedFiles.map((f) => ({ ...f })),
-		steps: state.steps.map((s) => ({
-			...s,
-			turnIndices: [...s.turnIndices],
-			tools: s.tools.map((t) => ({ ...t })),
-		})),
+		steps: state.steps.map(cloneStep),
 		history: state.history.map((h) => ({
 			...h,
 			touchedFiles: h.touchedFiles.map((f) => ({ ...f })),
-			steps: h.steps.map((s) => ({
-				...s,
-				turnIndices: [...s.turnIndices],
-				tools: s.tools.map((t) => ({ ...t })),
-			})),
+			steps: h.steps.map(cloneStep),
 		})),
+	};
+}
+
+function cloneStep(step: IntentStep): IntentStep {
+	return {
+		...step,
+		turnIndices: [...step.turnIndices],
+		tools: step.tools.map((tool) => ({ ...tool })),
+		fileChanges: step.fileChanges?.map((file) => ({ ...file })),
 	};
 }

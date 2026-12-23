@@ -9,6 +9,8 @@ import {
 import { cleanText, normalizePhase } from "./state.ts";
 import type { DetailLevel, IntentPatch, IntentState, PatchOp, RioConfig, TurnDelta } from "./types.ts";
 
+const SIDECAR_TIMEOUT_MS = 60_000;
+
 const VALID_OPS: ReadonlySet<PatchOp> = new Set([
 	"keep",
 	"push",
@@ -183,6 +185,9 @@ export async function runSidecarAnalysis(
 	signal?: AbortSignal,
 	fallbackModel?: Model<Api>,
 ): Promise<SidecarCallResult> {
+	const deadline = AbortSignal.timeout(SIDECAR_TIMEOUT_MS);
+	const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+	requestSignal.throwIfAborted();
 	const model = resolveSidecarModel(modelRegistry, config, fallbackModel);
 	if (!model) {
 		const target = config.provider ? `${config.provider}/${config.modelId}` : config.modelId || "auto";
@@ -214,11 +219,22 @@ export async function runSidecarAnalysis(
 			maxTokens: profile.maxTokens,
 			cacheRetention: "none",
 			sessionId: uuidv7(),
-			signal,
+			signal: requestSignal,
 		},
 	);
 
-	const message = await stream.result();
+	const result = stream.result();
+	// Some providers do not settle their stream on abort. Release the queue anyway.
+	let onAbort!: () => void;
+	const aborted = new Promise<never>((_, reject) => {
+		onAbort = () => reject(requestSignal.reason);
+		requestSignal.addEventListener("abort", onAbort, { once: true });
+		if (requestSignal.aborted) onAbort();
+	});
+	const message = await Promise.race([result, aborted]).finally(() => {
+		requestSignal.removeEventListener("abort", onAbort);
+	});
+	requestSignal.throwIfAborted();
 	const latencyMs = Date.now() - start;
 
 	if (message.stopReason === "error" || message.stopReason === "aborted") {

@@ -20,7 +20,7 @@ test("formatRootQuestion keeps user prompt clean and collapses clipboard image p
 	assert.equal(formatRootQuestion(raw, 76, "zh"), "[图片] Look at this error");
 });
 
-test("Layer 0 placeholder upgrades in place on first sidecar patch without overwriting user prompt", () => {
+test("sidecar appends analysis after local tool activity without replacing it", () => {
 	const state = startNewRun(createEmptyState(), "Fix login 401 error");
 	ensurePlaceholderStep(state, 0, [{ toolCallId: "t1", toolName: "read", target: "auth/middleware.ts" }]);
 	recordToolStart(state, "t1", "read", { path: "src/auth/middleware.ts" }, 0);
@@ -42,13 +42,14 @@ test("Layer 0 placeholder upgrades in place on first sidecar patch without overw
 	);
 
 	assert.equal(state.goal, "Fix login 401 error");
-	assert.equal(state.steps.length, 1);
-	assert.equal(state.steps[0]!.isPlaceholder, false);
-	assert.equal(state.steps[0]!.intent, "Locate which layer throws 401");
-	assert.equal(state.steps[0]!.tools.length, 1);
+	assert.equal(state.steps.length, 2);
+	assert.equal(state.steps[0]!.intent, "Exploring context");
+	assert.equal(state.steps[0]!.tools[0]?.toolCallId, "t1");
+	assert.equal(state.steps[1]!.intent, "Locate which layer throws 401");
+	assert.deepEqual(state.steps[1]!.tools, []);
 });
 
-test("pivot marks previous step rejected and transfers current-turn tools to new step", () => {
+test("pivot appends the verdict and leaves tools on their original log entries", () => {
 	const state = startNewRun(createEmptyState(), "Fix login 401 error");
 	applyPatch(
 		state,
@@ -78,14 +79,14 @@ test("pivot marks previous step rejected and transfers current-turn tools to new
 		1,
 	);
 
-	assert.equal(state.steps.length, 2);
+	assert.equal(state.steps.length, 4);
 	assert.equal(state.steps[0]!.status, "rejected");
-	assert.equal(state.steps[0]!.verdict, "Ruled out; token expiry math is correct");
-	assert.equal(state.steps[0]!.tools.map((t) => t.toolCallId).join(","), "t1");
-
-	assert.equal(state.steps[1]!.status, "active");
-	assert.equal(state.steps[1]!.intent, "Check whether session cache write skips TTL refresh");
-	assert.equal(state.steps[1]!.tools.map((t) => t.toolCallId).join(","), "t2");
+	assert.equal(state.steps[0]!.verdict, undefined);
+	assert.equal(state.steps[1]!.tools[0]?.toolCallId, "t1");
+	assert.equal(state.steps[2]!.tools[0]?.toolCallId, "t2");
+	assert.equal(state.steps[3]!.status, "active");
+	assert.equal(state.steps[3]!.intent, "Check whether session cache write skips TTL refresh");
+	assert.equal(state.steps[3]!.verdict, "Ruled out; token expiry math is correct");
 });
 
 test("high detail patch retains evidence and nextPlan fields", () => {
@@ -164,12 +165,35 @@ test("new request archives previous trail and preserves late op=done verdict", (
 	assert.equal(state.steps[0]!.verdict, undefined);
 
 	applyPatch(state, { op: "done", prevVerdict: "Compact keeps extension state and snapshots intact" }, 1);
-	assert.equal(state.steps[0]!.verdict, "Compact keeps extension state and snapshots intact");
+	assert.equal(state.steps[0]!.verdict, undefined);
+	assert.equal(state.steps[1]!.status, "done");
+	assert.equal(state.steps[1]!.verdict, "Compact keeps extension state and snapshots intact");
 
 	state = startNewRun(state, "Add unit tests for compaction");
 	assert.equal(state.goal, "Add unit tests for compaction");
 	assert.equal(state.steps.length, 0);
 	assert.equal(state.history.length, 1);
 	assert.equal(state.history[0]!.goal, "Does compact reset extension state?");
-	assert.equal(state.history[0]!.steps[0]!.verdict, "Compact keeps extension state and snapshots intact");
+	assert.equal(state.history[0]!.steps[1]!.verdict, "Compact keeps extension state and snapshots intact");
+});
+
+test("keep appends revised findings and warnings, while an empty keep adds nothing", () => {
+	const state = startNewRun(createEmptyState(), "Investigate retries");
+	applyPatch(state, { op: "push", intent: "Check retries", evidence: "Request timed out", warning: "Repeated timeouts" }, 0);
+	applyPatch(state, { op: "keep", evidence: "Retry succeeds", warning: null }, 1);
+	applyPatch(state, { op: "keep" }, 2);
+
+	assert.deepEqual(state.steps.map((step) => step.evidence), ["Request timed out", "Retry succeeds"]);
+	assert.deepEqual(state.steps.map((step) => step.warning), ["Repeated timeouts", null]);
+	assert.equal(state.warning, undefined);
+});
+
+test("starting new runs does not evict earlier log entries", () => {
+	let state = createEmptyState();
+	for (let i = 0; i < 15; i++) {
+		state = startNewRun(state, `Request ${i}`);
+		applyPatch(state, { op: "push", intent: `Finding ${i}` }, 0);
+	}
+	assert.equal(state.history.length, 14);
+	assert.equal(state.history[0]?.steps[0]?.intent, "Finding 0");
 });

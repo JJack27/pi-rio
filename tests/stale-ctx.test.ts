@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import piRioExtension from "../src/index.ts";
@@ -25,7 +26,7 @@ function fakeModel(): Model<Api> {
  * Mimics Pi's real ExtensionRunner ctx: every getter calls assertActive(),
  * which throws once the runner is invalidated (print-mode exit, reload, session replace).
  */
-function createStalableCtx(streamSimple: () => unknown) {
+function createStalableCtx(streamSimple: (...args: Parameters<ExtensionContext["modelRegistry"]["streamSimple"]>) => unknown) {
 	let stale = false;
 	const model = fakeModel();
 	const guard = <T>(value: T): T => {
@@ -75,19 +76,23 @@ function loadExtension() {
 	return handlers;
 }
 
-test("sidecar finishing after the ctx goes stale (print mode exit) does not crash", async () => {
+test("message_end defers provider startup, and agent_settled does not wait for the result", async () => {
 	let releaseSidecar!: () => void;
 	const sidecarGate = new Promise<void>((resolve) => (releaseSidecar = resolve));
-	const streamSimple = () => ({
-		result: async () => {
-			await sidecarGate;
-			return {
-				stopReason: "stop",
-				content: [{ type: "text", text: '{"op":"push","phase":"explore","intent":"Check echo output"}' }],
-				usage: { input: 10, output: 5, cost: { total: 0 } },
-			};
-		},
-	});
+	let calls = 0;
+	const streamSimple = () => {
+		calls++;
+		return {
+			result: async () => {
+				await sidecarGate;
+				return {
+					stopReason: "stop",
+					content: [{ type: "text", text: '{"op":"push","phase":"explore","intent":"Check echo output"}' }],
+					usage: { input: 10, output: 5, cost: { total: 0 } },
+				};
+			},
+		};
+	};
 
 	const { ctx, invalidate } = createStalableCtx(streamSimple);
 	const handlers = loadExtension();
@@ -111,12 +116,17 @@ test("sidecar finishing after the ctx goes stale (print mode exit) does not cras
 			ctx,
 		);
 
+		assert.equal(calls, 0, "message_end must return before starting the request");
+		await setImmediate();
+		assert.equal(calls, 1);
+		assert.equal(handlers.get("agent_settled")!({ aborted: false }, ctx), undefined);
+
 		// Pi finishes the -p run and invalidates ctx while the sidecar request is still in flight.
 		invalidate();
 		releaseSidecar();
 
 		// Let the background drain loop resume and settle.
-		for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+		await setImmediate();
 
 		assert.deepEqual(unhandled, [], `Expected no unhandled rejection, got: ${String(unhandled[0])}`);
 	} finally {
@@ -127,8 +137,10 @@ test("sidecar finishing after the ctx goes stale (print mode exit) does not cras
 test("session_shutdown stops in-flight sidecar work from touching the stale ctx", async () => {
 	let releaseSidecar!: () => void;
 	const sidecarGate = new Promise<void>((resolve) => (releaseSidecar = resolve));
-	const streamSimple = () => ({
+	let signal: AbortSignal | undefined;
+	const streamSimple: Parameters<typeof createStalableCtx>[0] = (_model, _context, options) => ({
 		result: async () => {
+			signal = options?.signal;
 			await sidecarGate;
 			return {
 				stopReason: "stop",
@@ -159,14 +171,46 @@ test("session_shutdown stops in-flight sidecar work from touching the stale ctx"
 			ctx,
 		);
 
+		await setImmediate();
+		assert.equal(signal?.aborted, false);
 		await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+		assert.equal(signal?.aborted, true);
 		invalidate();
 		releaseSidecar();
 
-		for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+		await setImmediate();
 
 		assert.deepEqual(unhandled, [], `Expected no unhandled rejection, got: ${String(unhandled[0])}`);
 	} finally {
 		process.off("unhandledRejection", onUnhandled);
+	}
+});
+
+test("switching branches cancels deferred work without clearing the new run's queue", async () => {
+	let calls = 0;
+	const { ctx } = createStalableCtx(() => {
+		calls++;
+		return { result: () => new Promise(() => {}) };
+	});
+	const handlers = loadExtension();
+	const message = {
+		message: { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash" }] },
+	};
+
+	handlers.get("session_start")!({}, ctx);
+	try {
+		handlers.get("before_agent_start")!({ messageType: "user", prompt: "old branch" }, ctx);
+		handlers.get("message_end")!(message, ctx);
+		handlers.get("session_tree")!({}, ctx);
+		handlers.get("before_agent_start")!({ messageType: "user", prompt: "new branch" }, ctx);
+		handlers.get("message_end")!(message, ctx);
+		await setImmediate();
+
+		assert.equal(calls, 1);
+		handlers.get("message_end")!(message, ctx);
+		await setImmediate();
+		assert.equal(calls, 1, "the new branch still has a single in-flight request");
+	} finally {
+		await handlers.get("session_shutdown")!({}, ctx);
 	}
 });
